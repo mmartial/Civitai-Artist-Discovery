@@ -20,12 +20,18 @@ docker build -t discovery-container:local .
 export WANTED_DIR=`pwd`/discovery-container
 mkdir -p $WANTED_DIR/discovery-data $WANTED_DIR/discovery-secrets
 chmod 700 $WANTED_DIR/discovery-secrets
-# Generate a key directly to a host file, without printing it.
-(umask 077; docker run --rm --entrypoint python discovery-container:local \
-  -c 'from cryptography.fernet import Fernet; import sys; sys.stdout.buffer.write(Fernet.generate_key())' \
-  > $WANTED_DIR/discovery-secrets/credential_key)
 export DISCOVERY_DATA_DIR=$WANTED_DIR/discovery-data
 export DISCOVERY_KEY_FILE=$WANTED_DIR/discovery-secrets/credential_key
+# Generate a key only if none exists, without printing it. The key is written to a
+# private temporary file and hard-linked into place; `ln` refuses to replace an
+# existing key, so rerunning this block never truncates or overwrites it.
+if [ ! -e "$DISCOVERY_KEY_FILE" ]; then
+  KEY_TMP=$(mktemp "$WANTED_DIR/discovery-secrets/.credential_key.XXXXXX")
+  docker run --rm --network none --entrypoint python discovery-container:local \
+    -c 'from cryptography.fernet import Fernet; import sys; sys.stdout.buffer.write(Fernet.generate_key())' \
+    > "$KEY_TMP" && [ -s "$KEY_TMP" ] && ln "$KEY_TMP" "$DISCOVERY_KEY_FILE"
+  rm -f "$KEY_TMP"
+fi
 export WANTED_UID=$(id -u)
 export WANTED_GID=$(id -g)
 docker compose up --build -d
@@ -45,9 +51,11 @@ An empty directory is initialized automatically. Existing data is never recursiv
 chowned by default. If it is not writable, correct the dedicated directory's host
 permissions. Explicit `FIX_DATA_OWNERSHIP=true docker compose up -d --force-recreate`
 repairs ownership within `/data`, refuses nested mounts, and does not follow
-symlinks. With the restricted capability set, directories must be traversable by
-initialization for recursive repair; restrictive existing permissions may require
-host-side ownership preparation instead. This changes host ownership too. Unset the option after repair. UID
+symlinks. Initialization has no DAC_READ_SEARCH capability, so repair briefly
+assigns each directory to root before entering it, then assigns everything to the
+mapped UID/GID. This handles data Discovery created under a previous UID. Directories
+whose owner has no search (`x`) permission still require host-side ownership
+preparation. This changes host ownership too. Unset the option after repair. UID
 collisions with unrelated image accounts are rejected; existing non-root groups
 can be reused. The default umask is `0027`.
 

@@ -2,7 +2,6 @@
 Run: python3 tests/container_docker.py [image]
 Build the image first. Only the disposable published loopback endpoint is contacted; no provider APIs are used.
 """
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +16,23 @@ IMAGE = sys.argv[1] if len(sys.argv) > 1 else 'discovery-container:local'
 
 def docker(*args, check=True):
     return subprocess.run(['docker', *args], capture_output=True, text=True, check=check)
+
+# Container-created files are owned by the mapped UID/GID and may be owner-only. On native
+# Linux the host test user usually has a different UID, so never read them from the host:
+# inspect them in a disposable container running as the mapped identity instead.
+SNAPSHOT = """import hashlib, json, os, pathlib
+data = pathlib.Path('/data')
+assert not (data / 'running-instance.json').exists()
+print(json.dumps({str(p.relative_to(data)): hashlib.sha256(p.read_bytes()).hexdigest()
+                  for p in sorted(data.rglob('*')) if p.is_file()}))"""
+
+def as_mapped(args, uid, gid, *command):
+    return docker('run', '--rm', *args, '--user', f'{uid}:{gid}', '--entrypoint', command[0], IMAGE, *command[1:])
+
+def snapshot(args, uid, gid):
+    files = json.loads(as_mapped(args, uid, gid, 'python', '-c', SNAPSHOT).stdout)
+    assert files, 'expected persisted files under /data'
+    return files
 
 with tempfile.TemporaryDirectory(prefix='cad3-docker-') as temporary:
     root = Path(temporary)
@@ -80,14 +96,13 @@ assert request('/api/app/restart',origin='http://localhost:8765',post=True)==409
         assert 'synthetic-secret' not in logs.stdout + logs.stderr
         docker('stop', '-t', '20', name)
         assert docker('inspect', '-f', '{{.State.ExitCode}}', name).stdout.strip() == '0'
-        assert not (data / 'running-instance.json').exists()
         docker('rm', name)
-        preserved = {str(p.relative_to(data)): hashlib.sha256(p.read_bytes()).hexdigest() for p in data.rglob('*') if p.is_file()}
+        preserved = snapshot(common, 12345, 12346)
         # Recreate with the original bind mount and a different UID/GID: ownership repair is explicit.
         docker('run', '--rm', *common, '-e', 'WANTED_UID=12347', '-e', 'WANTED_GID=12348',
                '-e', 'FIX_DATA_OWNERSHIP=true', IMAGE, 'python', '-c',
                "from discovery import container_runtime as r; import os; assert os.getuid()==12347; assert r.load()['access_token']=='synthetic-persistent-token'")
-        assert preserved == {str(p.relative_to(data)): hashlib.sha256(p.read_bytes()).hexdigest() for p in data.rglob('*') if p.is_file()}
+        assert preserved == snapshot(common, 12347, 12348)
         for value in ('0', 'invalid'):
             result = docker('run', '--rm', *common, '-e', f'WANTED_UID={value}', IMAGE, 'true', check=False)
             assert result.returncode != 0
@@ -99,7 +114,7 @@ assert request('/api/app/restart',origin='http://localhost:8765',post=True)==409
         assert docker('run', '--rm', *common, '-e', 'WANTED_UID=12347', '-e', 'WANTED_GID=12348', IMAGE,
                       'python', '-c', 'import os; os.setuid(0)', check=False).returncode != 0
         # Refuse ownership repair across a nested mount.
-        (data / 'nested').mkdir()
+        as_mapped(common, 12347, 12348, 'mkdir', '/data/nested')
         result = docker('run', '--rm', *common, '--tmpfs', '/data/nested', '-e', 'FIX_DATA_OWNERSHIP=true', IMAGE, 'true', check=False)
         assert result.returncode != 0 and 'nested mounts' in result.stderr
         # Exercise real Linux permissions independently of Desktop bind translation.
@@ -121,3 +136,6 @@ assert request('/api/app/restart',origin='http://localhost:8765',post=True)==409
         print('PASS: real gosu identity/capabilities, bind persistence, ownership repair, ID rejection, group reuse, HTTP guards, callback log redaction, SIGTERM, invalid key')
     finally:
         docker('rm', '-f', name, check=False)
+        # Mapped-UID files cannot be removed by a different host user on native Linux.
+        docker('run', '--rm', '--network', 'none', '-v', f'{data}:/data', '--entrypoint', 'find',
+               IMAGE, '/data', '-mindepth', '1', '-delete', check=False)

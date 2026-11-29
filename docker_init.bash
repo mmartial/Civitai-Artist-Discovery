@@ -35,7 +35,15 @@ for line in Path('/proc/self/mountinfo').read_text().splitlines():
     if mount.startswith('/data/'):
         raise SystemExit('Ownership repair refuses nested mounts under /data')
 PY
-    find -P /data -xdev -exec chown -h "$WANTED_UID:$WANTED_GID" {} + || fail 'Ownership repair could not traverse existing permissions; prepare ownership on the host.'
+    # Initialization holds CHOWN but not DAC_READ_SEARCH, so root cannot enter another
+    # account's 0750 directories (for example those Discovery itself created under the
+    # default umask with a previous UID). Pass 1 claims each directory for root before
+    # descending into it (pre-order, one chown per directory) so it becomes traversable.
+    # Pass 2 hands everything to the mapped identity depth-first, so no directory is
+    # given away before its contents have been visited.
+    find -P /data -xdev -type d -exec chown -h 0:0 {} \; \
+        && find -P /data -xdev -depth -exec chown -h "$WANTED_UID:$WANTED_GID" {} + \
+        || fail 'Ownership repair could not traverse existing permissions; prepare ownership on the host.'
 elif entries=$(find /data -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null); then
     if [[ -z $entries ]]; then chown -h "$WANTED_UID:$WANTED_GID" /data; fi
 fi
